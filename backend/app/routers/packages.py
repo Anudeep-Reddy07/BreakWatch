@@ -1,9 +1,12 @@
 import json
+from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
+from kombu.exceptions import OperationalError
+from redis import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -11,9 +14,11 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import IncidentAdvisory, RawSignal, TrackedPackage
 from app.schemas import PackageCreate, PingRequest, PreviewRequest
-from app.services.canary import check_canary
+from app.services import cache
+from app.services.canary import canary_result, check_canary
 from app.services.github_client import RateLimited, preview_repo
-from app.services.ingestion import register, save_signals
+from app.services.ingestion import register
+from app.worker.tasks import sync_package_signals
 
 router = APIRouter(prefix="/api/packages", tags=["packages"])
 
@@ -46,22 +51,13 @@ async def ping(request: PingRequest):
         raise HTTPException(502, "Endpoint unreachable")
 
 
-async def collect(request: PackageCreate):
-    data = await preview(request)
-    canary = None
-    if request.canary_url:
-        try:
-            canary = await ping(PingRequest(url=request.canary_url))
-        except HTTPException as exc:
-            if exc.status_code == 422:
-                raise
-            canary = {"error": exc.detail}
-    return data, canary
-
-
 @router.post("", status_code=201)
 async def create_package(request: PackageCreate, db: Session = Depends(get_db)):
-    data, canary = await collect(request)
+    data = await preview(request)
+    try:
+        canary = await canary_result(str(request.canary_url)) if request.canary_url else None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     try:
         return await run_in_threadpool(register, db, request, data, canary)
     except IntegrityError as exc:
@@ -70,6 +66,10 @@ async def create_package(request: PackageCreate, db: Session = Depends(get_db)):
 
 @router.get("")
 def list_packages(db: Session = Depends(get_db)):
+    cached = cache.get_summary()
+    if cached is not None:
+        return cached
+
     latest = (
         select(RawSignal.body)
         .where(RawSignal.package_id == TrackedPackage.id, RawSignal.source_type == "canary")
@@ -84,10 +84,12 @@ def list_packages(db: Session = Depends(get_db)):
         .group_by(TrackedPackage.id)
         .order_by(TrackedPackage.name)
     )
-    return [
+    rows = [
         dict(jsonable_encoder(pkg), signal_count=count, latency_ms=json.loads(body or "{}").get("latency_ms"))
         for pkg, count, body in db.execute(query)
     ]
+    cache.set_summary(rows)
+    return rows
 
 
 def get_package(db: Session, package_id: int):
@@ -122,12 +124,23 @@ def package_detail(package_id: int, db: Session = Depends(get_db)):
 def delete_package(package_id: int, db: Session = Depends(get_db)):
     db.delete(get_package(db, package_id))
     db.commit()
+    cache.invalidate_summary()
 
 
-@router.post("/{package_id}/refresh")
-async def refresh_package(package_id: int, db: Session = Depends(get_db)):
-    package = await run_in_threadpool(get_package, db, package_id)
-    request = PackageCreate(repo=f"{package.repo_owner}/{package.repo_name}", canary_url=package.canary_url)
-    await run_in_threadpool(db.commit)
-    data, canary = await collect(request)
-    return await run_in_threadpool(save_signals, db, package, data, canary)
+@router.post("/{package_id}/sync", status_code=202)
+def sync_package(package_id: int, db: Session = Depends(get_db)):
+    get_package(db, package_id)
+    try:
+        task = sync_package_signals.apply_async(args=(package_id,), retry=False)
+    except (OperationalError, RedisError, RuntimeError) as exc:
+        raise HTTPException(503, "Sync queue unavailable") from exc
+    return {"task_id": task.id, "status": "QUEUED"}
+
+
+@router.get("/sync/{task_id}")
+def sync_status(task_id: UUID):
+    try:
+        status = sync_package_signals.AsyncResult(str(task_id)).state
+    except RedisError as exc:
+        raise HTTPException(503, "Sync status unavailable") from exc
+    return {"task_id": task_id, "status": status}

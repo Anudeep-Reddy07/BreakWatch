@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models import RawSignal, TrackedPackage
 from app.schemas import PackageCreate, normalize_name
+from app.services.cache import invalidate_summary
 
 
 def register(db: Session, request: PackageCreate, preview: dict, canary: dict | None):
@@ -58,5 +59,6 @@ def save_signals(db: Session, package: TrackedPackage, preview: dict, canary: di
         )
     db.add_all(signals.values())
     db.commit()
+    invalidate_summary()
     db.refresh(package)
     return package

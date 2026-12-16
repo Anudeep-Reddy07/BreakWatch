@@ -65,5 +65,14 @@ export const api = {
   detail: (id: number) => request<Detail>(`packages/${id}`),
   add: (repo: string, url: string) => request<Package>('packages', { repo, canary_url: url || null }),
   scan: (content: string) => request<Match[]>('manifests/scan', { content }),
-  refresh: (id: number) => request<Package>(`packages/${id}/refresh`, {}),
+  async refresh(id: number) {
+    const { task_id } = await request<{ task_id: string }>(`packages/${id}/sync`, {})
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2000))
+      const { status } = await request<{ status: string }>(`packages/sync/${task_id}`)
+      if (status === 'SUCCESS') return
+      if (status === 'FAILURE' || status === 'REVOKED') throw new Error('Sync failed. Try again later.')
+    }
+    throw new Error('Sync is still pending. The watchlist will update automatically.')
+  },
 }

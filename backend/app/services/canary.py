@@ -32,3 +32,12 @@ async def check_canary(target: str) -> dict:
             ) as response:
                 latency = round((perf_counter() - start) * 1000, 2)
                 return {"status_code": response.status_code, "latency_ms": latency}
+
+
+async def canary_result(target: str) -> dict:
+    try:
+        return await check_canary(target)
+    except (httpx.TimeoutException, TimeoutError):
+        return {"error": "Endpoint timed out"}
+    except (httpx.RequestError, OSError):
+        return {"error": "Endpoint unreachable"}
