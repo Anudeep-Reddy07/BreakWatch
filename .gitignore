@@ -1,0 +1,6 @@
+.venv/
+.env
+__pycache__/
+.git-local/
+.venv314/
+.DS_Store
