@@ -25,6 +25,8 @@ async def fetch_signals(repo: str, url: str | None):
     max_retries=4,
 )
 def sync_package_signals(package_id: int):
+    from app.services.analyzer import analyze
+
     with Session(engine) as db:
         package = db.get(TrackedPackage, package_id)
         if package is None:
@@ -37,6 +39,7 @@ def sync_package_signals(package_id: int):
         package = db.get(TrackedPackage, package_id, with_for_update=True)
         if package is not None:
             save_signals(db, package, data, canary)
+            asyncio.run(analyze(db, package))
 
 
 @celery_app.task

@@ -1,5 +1,6 @@
 from datetime import datetime
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -30,6 +31,7 @@ class RawSignal(Base):
     external_id: Mapped[str] = mapped_column(unique=True)
     title: Mapped[str]
     body: Mapped[str | None]
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(384), deferred=True)
     url: Mapped[str]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
