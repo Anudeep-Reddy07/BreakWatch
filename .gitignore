@@ -4,3 +4,5 @@ __pycache__/
 .git-local/
 .venv314/
 .DS_Store
+node_modules/
+dist/

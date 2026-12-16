@@ -1,3 +1,5 @@
+import json
+
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
@@ -11,7 +13,7 @@ from app.models import IncidentAdvisory, RawSignal, TrackedPackage
 from app.schemas import PackageCreate, PingRequest, PreviewRequest
 from app.services.canary import check_canary
 from app.services.github_client import RateLimited, preview_repo
-from app.services.ingestion import register
+from app.services.ingestion import register, save_signals
 
 router = APIRouter(prefix="/api/packages", tags=["packages"])
 
@@ -44,8 +46,7 @@ async def ping(request: PingRequest):
         raise HTTPException(502, "Endpoint unreachable")
 
 
-@router.post("", status_code=201)
-async def create_package(request: PackageCreate, db: Session = Depends(get_db)):
+async def collect(request: PackageCreate):
     data = await preview(request)
     canary = None
     if request.canary_url:
@@ -55,6 +56,12 @@ async def create_package(request: PackageCreate, db: Session = Depends(get_db)):
             if exc.status_code == 422:
                 raise
             canary = {"error": exc.detail}
+    return data, canary
+
+
+@router.post("", status_code=201)
+async def create_package(request: PackageCreate, db: Session = Depends(get_db)):
+    data, canary = await collect(request)
     try:
         return await run_in_threadpool(register, db, request, data, canary)
     except IntegrityError as exc:
@@ -63,13 +70,24 @@ async def create_package(request: PackageCreate, db: Session = Depends(get_db)):
 
 @router.get("")
 def list_packages(db: Session = Depends(get_db)):
+    latest = (
+        select(RawSignal.body)
+        .where(RawSignal.package_id == TrackedPackage.id, RawSignal.source_type == "canary")
+        .order_by(RawSignal.id.desc())
+        .limit(1)
+        .correlate(TrackedPackage)
+        .scalar_subquery()
+    )
     query = (
-        select(TrackedPackage, func.count(RawSignal.id))
+        select(TrackedPackage, func.count(RawSignal.id), latest)
         .outerjoin(RawSignal)
         .group_by(TrackedPackage.id)
         .order_by(TrackedPackage.name)
     )
-    return [dict(jsonable_encoder(pkg), signal_count=count) for pkg, count in db.execute(query)]
+    return [
+        dict(jsonable_encoder(pkg), signal_count=count, latency_ms=json.loads(body or "{}").get("latency_ms"))
+        for pkg, count, body in db.execute(query)
+    ]
 
 
 def get_package(db: Session, package_id: int):
@@ -104,3 +122,12 @@ def package_detail(package_id: int, db: Session = Depends(get_db)):
 def delete_package(package_id: int, db: Session = Depends(get_db)):
     db.delete(get_package(db, package_id))
     db.commit()
+
+
+@router.post("/{package_id}/refresh")
+async def refresh_package(package_id: int, db: Session = Depends(get_db)):
+    package = await run_in_threadpool(get_package, db, package_id)
+    request = PackageCreate(repo=f"{package.repo_owner}/{package.repo_name}", canary_url=package.canary_url)
+    await run_in_threadpool(db.commit)
+    data, canary = await collect(request)
+    return await run_in_threadpool(save_signals, db, package, data, canary)
