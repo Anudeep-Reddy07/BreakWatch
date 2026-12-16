@@ -1,0 +1,25 @@
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+out=Path('docs/screenshots')
+out.mkdir(parents=True, exist_ok=True)
+with sync_playwright() as pw:
+    browser=pw.chromium.launch()
+    page=browser.new_page(viewport={'width':1440,'height':900},device_scale_factor=1)
+    page.set_default_timeout(15000)
+    page.goto('http://127.0.0.1:5173')
+    page.locator('.entry').nth(3).wait_for()
+    def capture(name):
+        page.mouse.move(1,1)
+        page.screenshot(path=out/(name+'.png'),animations='disabled')
+    capture('dashboard')
+    page.locator('button.package').filter(has_text='edge-tts').click()
+    page.locator('.diff.after').wait_for()
+    capture('migration-diff')
+    page.keyboard.press('Escape')
+    page.get_by_role('button',name='Scan manifest').click()
+    modal=page.get_by_role('dialog')
+    modal.locator('textarea').fill('edge-tts==6.1.14\nfastapi>=0.115\nhttpx[http2]==0.28.1\ncelery[redis]>=5.4\npydantic>=2.10')
+    modal.get_by_role('button',name='Scan manifest').click()
+    modal.get_by_text('5 dependencies found').wait_for()
+    capture('manifest-scan')
+    browser.close()

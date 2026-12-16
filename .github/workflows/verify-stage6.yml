@@ -1,0 +1,31 @@
+name: BreakWatch integration check
+on:
+  push:
+    branches: [stage6-verification]
+    paths: ['.github/workflows/verify-stage6.yml', 'backend/**', 'frontend/**', 'docker-compose.yml', 'capture.py', 'seed.py']
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build --wait
+      - run: |
+          docker compose ps
+          docker compose exec -T backend alembic current
+          docker compose exec -T celery_worker celery -A app.worker.celery_app inspect ping --timeout 8
+          docker compose cp backend/tests backend:/tmp/tests
+          docker compose exec -T backend sh -c 'pip install --target /tmp/deps pytest && PYTHONPATH=/tmp/deps python -m pytest -q /tmp/tests'
+          docker compose exec -T backend python < seed.py
+          python -m pip install playwright
+          python -m playwright install chromium
+          python capture.py
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add docs/screenshots/*.png
+          git commit -m 'capture dashboard and incident views'
+          git push origin HEAD:stage6-verification
+      - if: failure()
+        run: docker compose logs --tail 60
