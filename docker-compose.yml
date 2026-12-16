@@ -1,0 +1,70 @@
+x-backend: &backend
+  image: breakwatch-backend
+  environment:
+    DATABASE_URL: postgresql+psycopg://breakwatch:breakwatch@db:5432/breakwatch
+    REDIS_URL: redis://redis:6379/0
+    GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-10}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+    OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+  depends_on:
+    backend:
+      condition: service_healthy
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: breakwatch
+      POSTGRES_PASSWORD: breakwatch
+      POSTGRES_DB: breakwatch
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "breakwatch"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build: ./backend
+    <<: *backend
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/docs')"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+
+  celery_worker:
+    <<: *backend
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=1
+
+  celery_beat:
+    <<: *backend
+    command: celery -A app.worker.celery_app beat --loglevel=info --schedule=/tmp/celerybeat-schedule
+
+  frontend:
+    build: ./frontend
+    ports: ["127.0.0.1:5173:80"]
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  pgdata:
